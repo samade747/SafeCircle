@@ -70,8 +70,8 @@ export const make = (id, name, title) => ({
   events: [],
   cases: [],
 });
-export function log(c, msg, now) {
-  c.events.unshift({ msg, at: now, id: crypto.randomUUID() });
+export function log(c, msg, now, alert = false, to = null) {
+  c.events.unshift({ msg, alert, to, at: now, id: crypto.randomUUID() });
   c.events = c.events.slice(0, 80);
 }
 export function openCase(c, id, reason, now) {
@@ -91,15 +91,36 @@ export function openCase(c, id, reason, now) {
   incident.reason = reason;
   incident.backup = now + 60000;
   incident.ack = null;
-  log(c, m.name + " · " + reason, now);
+  log(c, m.name + " · " + reason, now, true);
   incident.notes.unshift(c.events[0]);
 }
 export function tick(c, now) {
   for (let [id, m] of Object.entries(c.members)) {
+    if (m.expires && m.expires <= now) {
+      delete c.members[id];
+      for (const u of Object.values(c.members)) {
+        if (u.audience) u.audience = u.audience.filter((k) => k !== id);
+        if (u.backupTo === id) delete u.backupTo;
+        if (u.boxes) delete u.boxes[id];
+      }
+      for (let incident of c.cases) {
+        if (incident.ack === id) {
+          incident.ack = null;
+          incident.backup = now;
+        }
+        for (let job in incident.tasks)
+          if (incident.tasks[job] === id) delete incident.tasks[job];
+      }
+      log(c, m.name + " · Guest access ended", now);
+      continue;
+    }
+    if (m.linkUntil <= now) delete m.link;
+    if (m.boxAt && now - m.boxAt > 3600000) delete m.boxes;
     if (m.until && m.until <= now) {
       m.until = 0;
       m.mode = modes[0];
       delete m.pos;
+      delete m.boxes;
     }
     if (m.pos && now - m.pos.at > 3600000) delete m.pos;
     if (m.session && now >= m.session.due) {
@@ -109,7 +130,15 @@ export function tick(c, now) {
   }
   for (let x of c.cases)
     if (!x.end && !x.ack && x.backup && now >= x.backup) {
-      log(c, x.name + " · Backup needed. No response yet.", now);
+      log(
+        c,
+        x.name + " · Backup needed. No response yet.",
+        now,
+        true,
+        c.members[c.members[x.person]?.backupTo]
+          ? c.members[x.person].backupTo
+          : null,
+      );
       x.notes.unshift(c.events[0]);
       x.backup = 0;
     }
@@ -139,13 +168,45 @@ export function apply(c, id, b, now) {
       check(modes.includes(b.mode));
       delete m.pos;
       delete m.battery;
+      delete m.boxes;
+      delete m.boxAt;
+      delete m.link;
       m.audience = Array.isArray(b.audience)
         ? b.audience
             .filter((u) => typeof u === "string" && Object.hasOwn(c.members, u))
             .slice(0, 15)
         : Object.keys(c.members);
+      m.encrypted =
+        !!b.encrypted && ["Journey", "Emergency only"].includes(b.mode);
       m.mode = b.mode;
       m.until = b.mode === "Journey" ? now + 60000 * minutes(b.minutes) : 0;
+      break;
+    case "backup":
+      check(!b.target || (other && b.target !== id));
+      m.backupTo = b.target || null;
+      check(["", "sms", "call"].includes(b.channel || ""));
+      m.channel = b.channel || "";
+      break;
+    case "publicKey":
+      check(typeof b.key === "string" && /^[A-Za-z0-9+/]{43}=$/.test(b.key));
+      m.key = b.key;
+      break;
+    case "travel":
+      check(m.session && m.session.started === b.started, "Timer changed");
+      check(
+        [
+          "Arrival detected",
+          "Outside planned route",
+          "No movement detected",
+        ].includes(b.reason),
+      );
+      if (b.reason === "Arrival detected") {
+        delete m.session;
+        log(c, who + b.reason, now, true);
+      } else if (!m.session[b.reason]) {
+        m.session[b.reason] = true;
+        log(c, who + b.reason + " · please check in", now, true);
+      }
       break;
     case "pulse": {
       check(
@@ -158,7 +219,33 @@ export function apply(c, id, b, now) {
           log(c, who + "Low battery", now);
         m.battery = b.battery;
       }
+      if (b.boxes) {
+        check(
+          m.encrypted &&
+            m.key &&
+            ["Journey", "Emergency only"].includes(m.mode) &&
+            (m.mode === "Journey" ||
+              c.cases.some(
+                (x) => x.person === id && !x.end && x.reason === "SOS",
+              )),
+        );
+        check(Number.isFinite(b.at) && Math.abs(now - b.at) < 60000);
+        if (!m.boxAt || b.at > m.boxAt) {
+          m.boxes = {};
+          m.boxAt = b.at;
+          for (const [k, v] of Object.entries(b.boxes)) {
+            check(
+              (k === id || m.audience.includes(k)) &&
+                c.members[k]?.key &&
+                typeof v === "string" &&
+                v.length < 640,
+            );
+            m.boxes[k] = v;
+          }
+        }
+      }
       if (b.pos) {
+        check(!m.encrypted, "Encrypted sharing required");
         let { lat, lng, at, accuracy } = b.pos;
         check(
           ["Approximate", "Journey"].includes(m.mode) ||
@@ -184,7 +271,18 @@ export function apply(c, id, b, now) {
                   at,
                   accuracy: Math.max(1000, accuracy),
                 }
-              : { lat, lng, at, accuracy };
+              : {
+                  lat,
+                  lng,
+                  at,
+                  accuracy,
+                  ...(Number.isFinite(b.pos.speed) && b.pos.speed >= 0
+                    ? { speed: b.pos.speed }
+                    : {}),
+                  ...(Number.isFinite(b.pos.heading) && b.pos.heading >= 0
+                    ? { heading: b.pos.heading }
+                    : {}),
+                };
       }
       break;
     }
@@ -209,7 +307,11 @@ export function apply(c, id, b, now) {
           "Caregiver walk",
         ].includes(b.kind),
       );
-      m.session = { kind: b.kind, due: now + minutes(b.minutes) * 60000 };
+      m.session = {
+        started: now,
+        kind: b.kind,
+        due: now + minutes(b.minutes) * 60000,
+      };
       log(c, who + b.kind + " timer started", now);
       break;
     case "extend":
@@ -236,7 +338,17 @@ export function apply(c, id, b, now) {
       if (now - b.at > 60000) who += "Delayed event · ";
       if (b.care && b.exit)
         openCase(c, id, "Caregiver alert · unexpected exit", now);
-      else log(c, who + (b.exit ? "Left" : "Entered") + " an agreed zone", now);
+      else
+        log(
+          c,
+          who +
+            (b.exit ? "Left" : "Entered") +
+            " an agreed zone" +
+            (b.unusual ? " · outside usual hours" : "") +
+            (b.exit ? " · two reliable readings" : ""),
+          now,
+          true,
+        );
       break;
     case "sos":
       openCase(c, id, "SOS", now);
@@ -267,8 +379,10 @@ export function apply(c, id, b, now) {
       check(x);
       x.end = now;
       note("Resolved · " + clean(b.reason));
-      if (c.members[x.person]?.mode === "Emergency only")
+      if (c.members[x.person]?.mode === "Emergency only") {
         delete c.members[x.person].pos;
+        delete c.members[x.person].boxes;
+      }
       break;
     case "remove":
       check(
@@ -280,10 +394,21 @@ export function apply(c, id, b, now) {
           id === b.target,
         "Active incident",
       );
+      check(
+        c.owner !== b.target ||
+          Object.keys(c.members).length === 1 ||
+          Object.entries(c.members).some(([k, u]) => k !== id && !u.expires),
+        "Remove temporary guests first",
+      );
       delete c.members[b.target];
+      for (let u of Object.values(c.members)) {
+        if (u.boxes) delete u.boxes[b.target];
+        if (u.backupTo === b.target) delete u.backupTo;
+      }
       for (let u of Object.values(c.members))
         if (u.audience) u.audience = u.audience.filter((k) => k !== b.target);
-      if (c.owner === b.target) c.owner = Object.keys(c.members)[0];
+      if (c.owner === b.target)
+        c.owner = Object.keys(c.members).find((k) => !c.members[k].expires);
       for (let a of c.cases) {
         if (a.ack === b.target) {
           a.ack = null;

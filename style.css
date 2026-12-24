@@ -657,3 +657,50 @@ h2 {
     min-height: 315px;
   }
 }
+.break {
+  overflow-wrap: anywhere;
+  font-family: monospace;
+}
+details {
+  margin: 14px 0;
+  border: 1px solid #dfe5f0;
+  background: #f7f9ff;
+  padding: 14px;
+  border-radius: 13px;
+}
+summary {
+  cursor: pointer;
+  color: #3248ac;
+  font-weight: 600;
+}
+.large,
+.large button,
+.large label,
+.large p,
+.large input,
+.large select {
+  font-size: 1.25rem;
+}
+.large button {
+  min-height: 55px;
+}
+.large .solo {
+  font-size: 0;
+}
+.large .tools .bell,
+.large #quick button > svg {
+  display: none;
+}
+.large .grid,
+.large #quick {
+  grid-template-columns: 1fr;
+}
+@media (max-width: 620px) {
+  .large nav button,
+  .large .heading button {
+    font-size: 1rem;
+  }
+  .large .brand {
+    font-size: 1.1rem;
+  }
+}

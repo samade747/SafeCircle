@@ -1,3 +1,8 @@
+import { propose, brief } from "./onboard.js";
+import { scheduled, observe, travel, nearest } from "./travel.js";
+import { pair, seal, unseal } from "./private.js";
+let circle = sessionStorage.activeSC || "";
+document.body.classList.toggle("large", localStorage.largeSC === "1");
 import L from "leaflet";
 import {
   ShieldCheck,
@@ -88,7 +93,7 @@ let c = sample(),
   account,
   obs = 0;
 const mine = () => c.members[id],
-  key = () => (demo ? "sc-practice" : "sc-" + id);
+  key = () => (demo ? "sc-practice" : "sc-" + id + "-" + circle);
 const zones = () =>
   JSON.parse(localStorage.getItem(key()) || "null") ??
   (demo
@@ -320,6 +325,13 @@ function profile(k) {
   modal(
     m.name,
     `<p>${esc(m.place || m.mode)} · ${age(m.seen)}</p><p>${p ? "Last point at " + time(p.at) + " · accuracy ±" + Math.ceil(p.accuracy) + " m" : "Location unavailable"}${m.ok ? " · Checked in " + time(m.ok) : ""}</p>` +
+      (p && Number.isFinite(p.speed)
+        ? "<p>" +
+          Math.round(p.speed * 3.6) +
+          " km/h " +
+          (Number.isFinite(p.heading) ? Math.round(p.heading) + "°" : "") +
+          "</p>"
+        : "") +
       (m.session ? "<p>Next check-in " + time(m.session.due) + "</p>" : "") +
       (p ? btn("focus:" + k, "Show on map", MapIcon, "primary") : "") +
       (k === id
@@ -334,13 +346,241 @@ function response(x) {
   }
   modal(
     x.name + " · " + x.reason,
-    `<p>Contact local emergency services if needed. For a missing person, start searching immediately. A phone may have been left behind.</p>${btn("ack:" + x.id, "I’m responding", CheckCheck, "primary")}${c.members[x.person] ? btn("person:" + x.person, "Last update", MapPin) : ""}${jobs.map((j, i) => btn("task:" + x.id + ":" + i, j + " · " + (x.tasks[j] === id ? "Release" : esc(c.members[x.tasks[j]]?.name || "Claim")), null, "job")).join("")}<p>Unanswered alerts repeat once after one minute while a member is connected.</p>${x.notes.map((e) => "<p>" + time(e.at) + " " + esc(e.msg) + "</p>").join("")}${form("resolve", '<input type="hidden" name="case" value="' + x.id + '">' + field("reason", "How was safety confirmed?", 'maxlength="48"'), "Resolve incident")}`,
+    summary(x) +
+      btn("brief:" + x.id, "On-device AI recap") +
+      '<p id="brief"></p>' +
+      `<p>Contact local emergency services if needed. For a missing person, start searching immediately. A phone may have been left behind.</p>${btn("ack:" + x.id, "I’m responding", CheckCheck, "primary")}${c.members[x.person] ? btn("person:" + x.person, "Last update", MapPin) : ""}${jobs.map((j, i) => btn("task:" + x.id + ":" + i, j + " · " + (x.tasks[j] === id ? "Release" : esc(c.members[x.tasks[j]]?.name || "Claim")), null, "job")).join("")}<p>Unanswered alerts repeat once after one minute while a member is connected.</p>${x.notes.map((e) => "<p>" + time(e.at) + " " + esc(e.msg) + "</p>").join("")}${form("resolve", '<input type="hidden" name="case" value="' + x.id + '">' + field("reason", "How was safety confirmed?", 'maxlength="48"'), "Resolve incident")}`,
   );
 }
+function localPair() {
+  return pair(localStorage, key() + "-device");
+}
+function decode(view) {
+  if (!demo && Object.values(view.members).some((m) => m.sealed)) {
+    const { secret } = localPair();
+    for (let m of Object.values(view.members))
+      if (m.sealed) {
+        const point = unseal(m.sealed, m.key, secret);
+        if (point && point.at === m.boxAt) m.pos = point;
+      }
+  }
+  return view;
+}
+function encryptedPoint(pos) {
+  let peers = {},
+    keys = localPair(),
+    trusted = JSON.parse(localStorage.getItem(key() + "trusted") || "{}");
+  if (mine().key !== keys.key) throw Error("Register this device key first");
+  for (let k of [id, ...mine().audience]) {
+    let pk = c.members[k]?.key;
+    if (!pk || (k !== id && trusted[k] !== pk))
+      throw Error("Review recipient keys in privacy");
+    peers[k] = pk;
+  }
+  return { boxes: seal(pos, peers, keys.secret), at: pos.at };
+}
+async function notifications() {
+  if (
+    !window.PushManager ||
+    !navigator.serviceWorker ||
+    !window.Notification ||
+    !account.pushKey
+  )
+    throw Error(
+      "Push unavailable. On iOS install the app on your home screen first.",
+    );
+  if ((await Notification.requestPermission()) !== "granted")
+    throw Error("Notification permission denied");
+  await navigator.serviceWorker.register("/sw.js");
+  const reg = await navigator.serviceWorker.ready;
+  const sub =
+    (await reg.pushManager.getSubscription()) ||
+    (await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: account.pushKey,
+    }));
+  await sync({ op: "subscribe", sub: sub.toJSON() });
+  D.close();
+  toast("Push enabled for this circle");
+}
+function advanced() {
+  const m = mine();
+  modal(
+    "Safety controls",
+    "<h3>Backup contact</h3><p>When an incident is unacknowledged for a minute, the next check sends a reminder to your designated backup or the circle.</p>" +
+      form(
+        "backup",
+        '<label>Backup<select name="target"><option value="">Entire circle</option>' +
+          Object.entries(c.members)
+            .filter(([k]) => k !== id)
+            .map(
+              ([k, v]) =>
+                '<option value="' +
+                k +
+                '" ' +
+                (k === m.backupTo ? "selected" : "") +
+                ">" +
+                esc(v.name) +
+                "</option>",
+            )
+            .join("") +
+          "</select></label>" +
+          (account?.carrier
+            ? select(
+                "channel",
+                "When I receive a backup alert, also contact my verified number by",
+                ["", "sms", "call"],
+                m.channel,
+              )
+            : "<p>Automatic text and voice fallback unavailable for this account.</p>"),
+        "Save backup",
+      ) +
+      "<hr><h3>Accessible controls</h3>" +
+      btn(
+        "power",
+        localStorage.powerSC === "1"
+          ? "Use precise GPS"
+          : "Use lower-power GPS",
+      ) +
+      btn("large", "Toggle large controls", Eye) +
+      btn("voice", "Voice commands", Radio) +
+      btn("assist", "Safety guide", HeartHandshake) +
+      "<p>Voice input may use your browser provider. Say “check in”, “help”, “madad” or “timer” to open controls.</p>" +
+      form(
+        "pin",
+        field(
+          "pin",
+          "Local duress code (4–8 digits)",
+          'type=password pattern="[0-9]{4,8}" autocomplete=off',
+        ) +
+          "<p>Using this code during check-in sends SOS instead. The incident is visible on your screen and to your circle. No stealth guarantee.</p>",
+        "Save code",
+      ) +
+      btn("clearPin", "Remove code") +
+      "<p>Optional shortcut sends SOS immediately after three quick taps on the SafeCircle logo. Your circle and dashboard will show the alert.</p>" +
+      btn(
+        "quickHelp",
+        localStorage.getItem(key() + "quick") === "yes"
+          ? "Disable triple tap"
+          : "Enable triple tap",
+      ) +
+      (!demo
+        ? "<hr><h3>Device alerts</h3>" +
+          btn("notify", "Enable push", Bell) +
+          btn("unsub", "Disable my pushes for this circle") +
+          "<h3>Android companion</h3><p>Pair this circle for eight hours. The companion can send zone events and SOS, report positions under active sharing permissions and check for new alert IDs. Saving privacy revokes it.</p>" +
+          btn("link", "Pair Android", Phone) +
+          (m.linked ? btn("unlink", "Revoke device") : "") +
+          "<h3>Encrypted location</h3><p>Register one browser per person. Compare keys directly before selecting recipients. A new key replaces your earlier browser key. Keys are stored in this browser and cannot be recovered after clearing storage.</p>" +
+          btn("register", "Register this browser") +
+          Object.values(c.members)
+            .map(
+              (u) =>
+                '<p class="break">' +
+                esc(u.name) +
+                " · " +
+                esc(u.key || "No key") +
+                "</p>",
+            )
+            .join("")
+        : ""),
+  );
+}
+function guide() {
+  modal(
+    "Safety guide · رہنمائی",
+    '<p>In danger, call local emergency services first. SOS only contacts your circle. For a missing person, start a search immediately.</p><p lang="ur" dir="rtl">خطرے کی صورت میں مقامی ایمرجنسی سروس کو فوراً کال کریں۔ ایس او ایس صرف آپ کے گروپ کو اطلاع دیتا ہے۔ اگر کوئی لاپتہ ہے تو فوراً تلاش شروع کریں۔</p><p>Khatre mein foran local emergency service ko call karein. SOS sirf aap ke circle ko ittila deta hai.</p>' +
+      contact() +
+      btn("sos", "SOS", Radio, "red"),
+  );
+}
+function tripFields() {
+  let options = zones()
+    .map((z, i) => '<option value="' + i + '">' + esc(z.name) + "</option>")
+    .join("");
+  return (
+    '<details><summary>Arrival, route and inactivity checks</summary><p>Requires active GPS. When two reliable readings are inside your destination, the timer ends. A phone arriving does not confirm personal safety.</p><label>Destination<select name="dest"><option value="">No automatic arrival</option>' +
+    options +
+    '</select></label><label>Optional waypoint<select name="via"><option value="">Direct line</option>' +
+    options +
+    '</select></label><label>Alert outside a straight-line corridor<select name="corridor"><option value="">Off</option><option value="250">250 m</option><option value="500">500 m</option><option value="1000">1 km</option></select></label><label>Inactivity reminder<select name="idle"><option value="">Off</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option></select></label></details>'
+  );
+}
+let trip,
+  pending = false;
+async function checkTravel() {
+  if (
+    !trip ||
+    pending ||
+    !mine().session ||
+    mine().session.started !== trip.started
+  )
+    return;
+  const reason = travel(trip, fix, Date.now());
+  if (!reason) return;
+  pending = true;
+  try {
+    await sync({ op: "travel", reason, started: trip.started });
+    if (reason === "Arrival detected") trip = null;
+    else if (reason === "Outside planned route") trip.warned = true;
+    else trip.still = true;
+    toast(reason);
+  } catch {
+    toast("Travel update not confirmed");
+  } finally {
+    pending = false;
+  }
+}
+function summary(x) {
+  const near = nearest(c, x, Date.now());
+  return (
+    "<p>" +
+    esc(x.name) +
+    " · " +
+    Math.floor((Date.now() - x.at) / 60000) +
+    " min since alert · " +
+    Object.keys(x.tasks).length +
+    " of " +
+    jobs.length +
+    " tasks claimed. " +
+    (x.ack
+      ? esc(c.members[x.ack]?.name) + " responded."
+      : "No response confirmed.") +
+    "</p>" +
+    (near
+      ? "<p>Closest recent shared position belongs to " +
+        esc(near.name) +
+        " (about " +
+        Math.round(near.d) +
+        " m away). Check availability.</p>"
+      : "")
+  );
+}
+async function pinDigest(pin) {
+  let raw = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(pin),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  let buf = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt: new TextEncoder().encode(key()),
+      iterations: 600000,
+      hash: "SHA-256",
+    },
+    raw,
+    256,
+  );
+  return btoa(String.fromCharCode(...new Uint8Array(buf)));
+}
+
 function settings() {
   modal(
     "Privacy & location",
-    `<p>All current and future circle members can see check-ins, incidents and timers. Events last up to 7 days. Pausing leaves active timers armed.</p>
+    `${btn("advanced", "Safety controls", Settings2, "primary")}<p>All current and future circle members can see check-ins, incidents and timers. Events last up to 7 days. Pausing leaves active timers armed.</p>
  <p>Status only shares no coordinates. Approximate rounds to 0.01°. Journey shares precise points until expiry. Emergency only shares precise points during your own SOS. Paused stops automatic updates.</p>
  ${form(
    "mode",
@@ -355,6 +595,11 @@ function settings() {
        .join("") +
      "<p>New members are excluded until selected. Circle alerts still go to everyone.</p>" +
      duration +
+     (!demo
+       ? "<label><input type=checkbox name=encrypted " +
+         (mine().encrypted ? "checked" : "") +
+         "> End-to-end encrypt precise points</label><p>Journey or Emergency only. Register and verify keys under Safety controls first. Saving revokes Android access.</p>"
+       : "") +
      "<p>Minutes apply to Journey only. Last points expire within an hour of inactivity when synced. OpenStreetMap receives map tile requests.</p>",
    "Save privacy",
  )}
@@ -384,7 +629,19 @@ function zoneForm(lat, lng) {
         ) +
         '<label>Optional rule in English or Roman Urdu<input name="words" maxlength="100" placeholder="Alert before 2 pm"></label><p>Try “2 pm” with “before”, or “school se 2 baje pm se pehle”. Review the proposed time below.</p>' +
         btn("parse", "Suggest time", Clock3) +
-        "<label>Only alert before (optional, device time)<input type=time name=before></label><label><input type=checkbox name=care> Caregiver alert on first reliable exit</label><p>While monitoring, your circle will see entry and exit events without the zone name. Enable GPS in privacy settings.</p>",
+        btn("propose", "On-device AI suggestion") +
+        "<label>Alert after (optional)<input type=time name=after></label><label>Only alert before (optional, device time)<input type=time name=before></label><details><summary>Days of week · default every day</summary>" +
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+          .map(
+            (d, i) =>
+              '<label><input name=days type=checkbox value="' +
+              i +
+              '">' +
+              d +
+              "</label>",
+          )
+          .join("") +
+        "</details><label><input type=checkbox name=care> Caregiver alert on first reliable exit</label><p>While monitoring, your circle will see entry and exit events without the zone name. Enable GPS in privacy settings.</p>",
       "Agree and save",
     ),
   );
@@ -416,13 +673,17 @@ async function api(b) {
   let r = await fetch("/api", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Circle": "1" },
-    body: JSON.stringify(b),
+    body: JSON.stringify({ ...b, circle }),
     signal: AbortSignal.timeout(10000),
   });
   let v = await r.json();
   if (v.anonymous) {
     anonymous = true;
-    if (!demo) location.reload();
+    if (!demo) {
+      stop();
+      location.reload();
+      throw Error("Sign in again");
+    }
     return v;
   }
   if (!r.ok) throw Error(v.error || "Sync failed");
@@ -450,14 +711,18 @@ async function sync(b, quiet = false) {
     let e = v.c.events[0];
     if (e && e.id !== latest && quiet) {
       toast(e.msg);
-      if (window.Notification?.permission === "granted")
+      if (!mine().registered && window.Notification?.permission === "granted")
         try {
           new Notification("SafeCircle · New circle activity");
         } catch {}
     }
     latest = e?.id;
-    c = v.c;
-    if (mine().mode === "Paused") stop();
+    c = decode(v.c);
+    if (mine().mode === "Paused") {
+      stop();
+      queue = [];
+      localStorage.removeItem(key() + "queue");
+    }
     render();
     return v;
   } catch (e) {
@@ -471,10 +736,19 @@ async function sync(b, quiet = false) {
 async function boot() {
   try {
     account = await api({ op: "read" });
+    if (!account.c && circle && !account.anonymous) {
+      circle = "";
+      delete sessionStorage.activeSC;
+      account = await api({ op: "read" });
+    }
     if (account.c) {
       c = account.c;
       id = account.id;
       demo = false;
+      circle = account.circle;
+      sessionStorage.activeSC = circle;
+      decode(c);
+      D.close();
       queue = JSON.parse(localStorage.getItem(key() + "queue") || "[]");
       latest = c.events[0]?.id;
       init();
@@ -505,7 +779,7 @@ async function pulse() {
     ? fix
     : mode === "Approximate"
       ? {
-          ...fix,
+          at: fix.at,
           lat: +fix.lat.toFixed(2),
           lng: +fix.lng.toFixed(2),
           accuracy: 1000,
@@ -515,7 +789,7 @@ async function pulse() {
     {
       op: "pulse",
       mode,
-      pos,
+      ...(pos && mine().encrypted ? encryptedPoint(pos) : { pos }),
       battery: battery ? Math.round(battery.level * 100) : undefined,
     },
     true,
@@ -545,6 +819,8 @@ function monitor() {
         lat: p.coords.latitude,
         lng: p.coords.longitude,
         accuracy: p.coords.accuracy,
+        speed: p.coords.speed,
+        heading: p.coords.heading,
         at: Math.round(p.timestamp),
       };
       geoStatus = "GPS ±" + Math.ceil(fix.accuracy) + " m · " + time(fix.at);
@@ -554,16 +830,24 @@ function monitor() {
         let status = assess(z, fix, now);
         z.status =
           status === "checking" || status === "uncertain" ? status : "";
-        let today = new Date().toTimeString().slice(0, 5);
+
         if (
           (status === "inside" || status === "outside") &&
-          (!z.before || today < z.before)
+          scheduled(z, new Date())
         )
-          queueZone(status === "outside", z.care);
+          queueZone(
+            status === "outside",
+            z.care,
+            observe(z, status === "outside", new Date()),
+          );
       }
       save(zs);
       render();
-      if (now - lastPulse > 5000) {
+      checkTravel();
+      if (
+        now - lastPulse >
+        (battery?.level < 0.2 && !mine().session ? 20000 : 5000)
+      ) {
         lastPulse = now;
         try {
           await pulse();
@@ -580,14 +864,19 @@ function monitor() {
       }
       render();
     },
-    { enableHighAccuracy: true, maximumAge: 5000, timeout: 20000 },
+    {
+      enableHighAccuracy: localStorage.powerSC !== "1",
+      maximumAge: 5000,
+      timeout: 20000,
+    },
   );
 }
 let queue = [],
   sending = false;
-function queueZone(exit, care) {
+function queueZone(exit, care, unusual) {
   queue.push({
     op: "zone",
+    unusual,
     exit,
     care,
     at: Date.now(),
@@ -601,7 +890,7 @@ async function flush() {
   sending = true;
   try {
     while (queue.length) {
-      if (mine().mode !== "Paused" && Date.now() - queue[0].at < 3600000)
+      if (mine().mode !== "Paused" && Date.now() - queue[0].at < 3590000)
         await sync(queue[0]);
       queue.shift();
       localStorage.setItem(key() + "queue", JSON.stringify(queue));
@@ -738,14 +1027,149 @@ async function run(a) {
       render();
       return;
     }
+    case "brief": {
+      let output = $("#brief");
+      output.textContent = "Generating…";
+      brief(c.cases.find((x) => x.id === k))
+        .then(
+          (t) => (output.textContent = "AI draft • Check the timeline. " + t),
+        )
+        .catch((e) => (output.textContent = e.message));
+      return;
+    }
+    case "propose": {
+      let input = $("[name=before]");
+      propose($("[name=words]").value)
+        .then((t) => {
+          input.value = t;
+          toast("AI suggested " + t + " · check before saving");
+        })
+        .catch((e) => toast(e.message));
+      return;
+    }
+    case "quickHelp": {
+      localStorage.setItem(
+        key() + "quick",
+        localStorage.getItem(key() + "quick") === "yes" ? "no" : "yes",
+      );
+      advanced();
+      return;
+    }
+    case "advanced":
+      advanced();
+      return;
+    case "assist":
+      guide();
+      return;
+    case "register":
+      await sync({ op: "publicKey", key: localPair().key });
+      advanced();
+      return;
+    case "unsub":
+      await sync({ op: "unsubscribe" });
+      D.close();
+      toast("Push removed for this circle");
+      return;
+    case "link": {
+      let v = await sync({ op: "connect" });
+      modal(
+        "Pair this phone",
+        '<p>Paste this private token into the SafeCircle Android companion. Do not share it. Generating a new one revokes the previous device.</p><input id="linktoken" readonly value="' +
+          esc(v.link) +
+          '">' +
+          btn("copylink", "Copy pairing token", Copy, "primary"),
+      );
+      return;
+    }
+    case "copylink":
+      await navigator.clipboard.writeText($("#linktoken").value);
+      toast("Copied");
+      return;
+    case "unlink":
+      await sync({ op: "disconnect" });
+      D.close();
+      toast("Android disconnected");
+      return;
+    case "large":
+      localStorage.largeSC = document.body.classList.toggle("large")
+        ? "1"
+        : "0";
+      D.close();
+      return;
+    case "voice": {
+      const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!Speech) throw Error("Speech recognition unavailable");
+      const r = new Speech();
+      r.lang = "en-US";
+      r.onresult = (e) => {
+        let t = e.results[0][0].transcript.toLowerCase();
+        if (/help|madad|sos/.test(t)) run("sos");
+        else if (/check/.test(t)) run("check");
+        else if (/timer/.test(t)) run("start");
+        else toast("Try help, timer or check in");
+      };
+      r.onerror = () => toast("Speech not recognized");
+      r.start();
+      toast("Listening…");
+      return;
+    }
+    case "clearPin":
+      localStorage.removeItem(key() + "pin");
+      advanced();
+      return;
+    case "circles": {
+      const v = await api({ op: "list" });
+      modal(
+        "My circles",
+        "<p>Only the selected circle uses this tab’s GPS. Timers continue in other circles.</p>" +
+          v.circles
+            .map((r) =>
+              btn(
+                "switch:" + r.id,
+                esc(r.title) + (r.id === circle ? " · current" : ""),
+                Users,
+                "job",
+              ),
+            )
+            .join("") +
+          btn("account", "Create or join another", UserPlus, "primary"),
+      );
+      return;
+    }
+    case "switch":
+      sessionStorage.activeSC = k;
+      location.reload();
+      return;
+    case "guest":
+      modal(
+        "Temporary access",
+        form(
+          "guest",
+          select("hours", "Hours after joining", ["1", "8", "24", "168"]) +
+            "<p>Guests can see circle activity and respond until expiry. Sharing coordinates requires each member’s consent.</p>",
+          "Generate invitation",
+        ),
+      );
+      return;
+    case "power":
+      localStorage.powerSC = localStorage.powerSC === "1" ? "0" : "1";
+      toast("Applies next time GPS starts");
+      return;
     case "manage":
       modal(
         c.title,
-        (demo
-          ? btn("account", "Create or join a real circle", UserPlus, "primary")
-          : id === c.owner
-            ? btn("invite", "Generate invite", UserPlus, "primary")
-            : "<p>Ask the owner for an invitation.</p>") +
+        (!demo ? btn("circles", "Switch or add circle", Users) : "") +
+          (demo
+            ? btn(
+                "account",
+                "Create or join a real circle",
+                UserPlus,
+                "primary",
+              )
+            : id === c.owner
+              ? btn("invite", "Generate invite", UserPlus, "primary") +
+                btn("guest", "Guest invite")
+              : "<p>Ask the owner for an invitation.</p>") +
           Object.entries(c.members)
             .map(
               ([u, v]) =>
@@ -793,7 +1217,13 @@ async function run(a) {
         "<p>Tell your circle you’re OK" +
           (m.session ? " and end your timer" : "") +
           ". Open incidents stay active.</p>" +
-          btn("ok", "I’m OK", CheckCheck, "primary") +
+          (localStorage.getItem(key() + "pin")
+            ? form(
+                "pincheck",
+                "<label>Check-in code (optional)<input type=password name=pin autocomplete=off></label>",
+                "I’m OK",
+              )
+            : btn("ok", "I’m OK", CheckCheck, "primary")) +
           btn("sos", "I need help", Radio, "danger"),
       );
       return;
@@ -817,6 +1247,7 @@ async function run(a) {
             k === "care" ? "Caregiver walk" : "Journey",
           ) +
             duration +
+            tripFields() +
             "<p>Your circle sees the deadline. A missed check-in appears when someone connects, even inside a zone. Keep a recipient online. This timer does not turn on GPS.</p>",
           "Start timer",
         ),
@@ -853,7 +1284,7 @@ async function run(a) {
             ? "Practice only. No real alert will be sent."
             : Object.keys(c.members).length === 1
               ? "You are the only member. No one else will receive this."
-              : "Only connected circle members can see alerts immediately.") +
+              : "Delivery depends on connectivity and push permissions.") +
           " This does not call emergency services.</p>" +
           btn("send", "Send SOS now", Radio, "red") +
           contact(),
@@ -909,11 +1340,7 @@ async function run(a) {
       monitor();
       return;
     case "notify":
-      toast(
-        window.Notification
-          ? "Notifications " + (await Notification.requestPermission())
-          : "Browser notifications unavailable",
-      );
+      await notifications();
       return;
     case "signout":
       stop();
@@ -926,9 +1353,80 @@ async function submit(f) {
   let b = Object.fromEntries(new FormData(f));
   b.op = f.dataset.op;
   if (b.minutes) b.minutes = +b.minutes;
-  if (b.op === "mode") b.audience = new FormData(f).getAll("audience");
+  if (b.op === "pin") {
+    localStorage.setItem(key() + "pin", await pinDigest(b.pin));
+    D.close();
+    toast("Code set");
+    return;
+  }
+  if (b.op === "pincheck") {
+    if (b.pin) {
+      if ((await pinDigest(b.pin)) !== localStorage.getItem(key() + "pin"))
+        throw Error("Code not recognized");
+      await run("send");
+    } else await run("ok");
+    return;
+  }
+  if (b.op === "guest") {
+    let v = await sync({ op: "invite", hours: +b.hours });
+    modal(
+      "One-use guest code",
+      "<p>Redeem within 30 minutes. Access lasts " +
+        +b.hours +
+        ' hours.</p><input readonly id="code" value="' +
+        v.code +
+        '">' +
+        btn("copy", "Copy invitation", Copy),
+    );
+    return;
+  }
+  if (b.op === "mode") {
+    b.audience = new FormData(f).getAll("audience");
+    if (b.encrypted) {
+      const peers = {};
+      if (
+        mine().key !== localPair().key ||
+        !["Journey", "Emergency only"].includes(b.mode)
+      )
+        throw Error("Register this browser and select a precise mode");
+      for (let k of b.audience) {
+        if (!c.members[k]?.key)
+          throw Error("Each recipient must register a key");
+        peers[k] = c.members[k].key;
+      }
+      if (
+        !confirm(
+          "Have you verified these recipient keys directly?\n" +
+            b.audience
+              .map((k) => c.members[k].name + " " + peers[k])
+              .join("\n"),
+        )
+      )
+        return;
+      localStorage.setItem(key() + "trusted", JSON.stringify(peers));
+    }
+  }
+  let plan;
+  if (b.op === "start") {
+    const zs = zones();
+    if (b.dest !== "" || +b.idle || +b.corridor) {
+      if (!fix || Date.now() - fix.at > 60000)
+        throw Error("Enable GPS first and wait for a fresh reading");
+      if (+b.corridor && b.dest === "")
+        throw Error("Select a destination first");
+      plan = {
+        from: fix,
+        dest: zs[b.dest],
+        via: b.via === "" ? [] : [zs[b.via]],
+        idle: +b.idle,
+        corridor: +b.corridor,
+      };
+    }
+    b = { op: "start", kind: b.kind, minutes: b.minutes };
+  }
   if (["create", "join"].includes(b.op)) {
-    await api(b);
+    const v = await api(b);
+    sessionStorage.activeSC = v.circle;
     location.reload();
     return;
   }
@@ -940,6 +1438,7 @@ async function submit(f) {
     if (b.words && !b.before)
       throw Error("Review the time first or clear the optional rule");
     delete b.words;
+    b.days = new FormData(f).getAll("days");
     save([
       ...zones(),
       { ...b, lat: +b.lat, lng: +b.lng, r: +b.r, care: !!b.care },
@@ -949,6 +1448,8 @@ async function submit(f) {
   } else {
     if (b.op === "resolve") b.op = "close";
     await sync(b);
+    if (b.op === "start")
+      trip = plan ? { ...plan, started: mine().session.started } : null;
     if (!demo && b.op === "mode" && fix && b.mode !== "Paused")
       pulse().catch(() => toast("Waiting for GPS update"));
     if (b.mode === "Paused") {
@@ -963,7 +1464,7 @@ async function submit(f) {
   D.close();
 }
 async function guard(fn, sos) {
-  if (busy) return;
+  if (busy && !sos) return;
   busy = true;
   try {
     await fn();
@@ -973,7 +1474,20 @@ async function guard(fn, sos) {
     busy = false;
   }
 }
+let taps = [];
 document.addEventListener("click", (e) => {
+  if (
+    e.target.closest(".brand") &&
+    localStorage.getItem(key() + "quick") === "yes"
+  ) {
+    let now = Date.now();
+    taps = [...taps.filter((t) => now - t < 1600), now];
+    if (taps.length >= 3) {
+      taps = [];
+      guard(() => run("send"), true);
+      return;
+    }
+  }
   let a = e.target.closest("[data-a]")?.dataset.a;
   if (a) guard(() => run(a), a === "send");
 });

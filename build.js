@@ -16,6 +16,12 @@ let js = (
   })
 ).outputFiles[0].text;
 let files = {
+  "/sw.js": ["text/javascript", read("sw.js", "utf8")],
+  "/manifest.webmanifest": [
+    "application/manifest+json",
+    read("manifest.webmanifest", "utf8"),
+  ],
+  "/shield.svg": ["image/svg+xml", read("shield.svg", "utf8")],
   "/": ["text/html", read("index.html", "utf8")],
   "/app.js": ["text/javascript", js],
   "/style.css": [

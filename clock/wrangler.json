@@ -1,0 +1,1 @@
+{"name":"safecircle-clock","main":"clock.js","compatibility_date":"2025-10-01","triggers":{"crons":["* * * * *"]}}
