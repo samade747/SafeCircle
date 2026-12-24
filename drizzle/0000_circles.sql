@@ -1,0 +1,1 @@
+CREATE TABLE circles (id TEXT PRIMARY KEY, invite TEXT UNIQUE, expires INTEGER, rev INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL CHECK(json_valid(data)));
